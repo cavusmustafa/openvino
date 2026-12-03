@@ -11,6 +11,7 @@
 #include "intel_gpu/op/placeholder.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
@@ -373,6 +374,36 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
                 }
             }
             org_fc->clear_control_dependencies();
+        }
+
+        // The fused weights, scales and zero points are new constants. The original ones are no longer uploaded, so
+        // nothing tells their owner that they were consumed: hint it here, as an upload would. A constant that is
+        // reused by the fused FC (a shared scalar zero point) or read by another node keeps its data.
+        const auto only_feeds_fused_fcs = [&](const std::shared_ptr<ov::Node>& node) {
+            for (const auto& u : node->get_users()) {
+                if (std::find(fc_nodes_vec.begin(), fc_nodes_vec.end(), u) == fc_nodes_vec.end()) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (const auto* outputs : {&weight_nodes, &scale_nodes, &zp_nodes}) {
+            for (const auto& output : *outputs) {
+                auto node = output.get_node_shared_ptr();
+                if (node == fused_zps || !only_feeds_fused_fcs(node)) {
+                    continue;
+                }
+                if (ov::is_type<ov::op::v0::Convert>(node) || ov::is_type<ov::op::v1::Transpose>(node)) {
+                    auto src = node->get_input_node_shared_ptr(0);
+                    if (src->get_users().size() != 1) {
+                        continue;
+                    }
+                    node = src;
+                }
+                if (auto c = ov::as_type_ptr<ov::op::v0::Constant>(node)) {
+                    ov::wsh::Extension::hint_evict(*c);
+                }
+            }
         }
 
         // Merge scalar multiply layers into one when all scalar constants have the same value.
