@@ -17,7 +17,9 @@
 #    include "graph/impls/onednn/utils.hpp"
 #    include "reorder_inst.h"
 #endif  // ENABLE_ONEDNN_FOR_GPU
+#include <functional>
 #include <list>
+#include <unordered_map>
 #include <memory>
 #include <queue>
 #include <unordered_set>
@@ -244,39 +246,112 @@ std::list<std::tuple<primitive_id, memory::ptr, cache_tuple>> propagate_constant
         return {};
     }
 
-    ExecutionConfig cf_config = config.clone();
-    cf_config.set_property(ov::intel_gpu::optimize_data(false));
-    cf_config.set_property(ov::intel_gpu::custom_outputs(const_outputs));
-    cf_config.finalize(engine);
-    auto prog = program::build_program(engine, nodes, cf_config, task_executor, true, onednn_impls);
-    network::ptr net = network::allocate_network(engine, prog, true, true);
-    std::map<primitive_id, cache_tuple> weightless_cache_map;
-    for (auto& cin : const_inputs) {
-        net->set_input_data(cin->id(), cin->get_attached_memory_ptr());
-
-        auto users = cin->get_users();
-        if (users.size() == 1 && users.front()->is_type<reorder>()) {
-            auto rprim = users.front()->as<reorder>().get_primitive();
-            auto copy = std::shared_ptr<reorder>(new reorder(*rprim));
-            auto id = rprim->id;
-            auto cache_ptr = cin->as<data>().get_primitive()->cache_info;
-            auto layout_ptr = std::make_shared<layout>(cin->get_output_layout());
-            weightless_cache_map.emplace(id, std::make_tuple(cache_ptr, layout_ptr, copy));
+    // The constant subgraphs are computed in batches of connected components, and the inputs that only constant
+    // nodes use are released after each batch: one network for all of them keeps every input and every output alive
+    // at the same time (for example all grouped scales and zero points of compressed weights and their reorders).
+    std::unordered_map<program_node*, program_node*> parent;
+    for (auto& n : nodes) {
+        parent[n.get()] = n.get();
+    }
+    std::function<program_node*(program_node*)> find = [&](program_node* x) {
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
+    };
+    for (auto& n : nodes) {
+        for (auto& dep : n->get_dependencies()) {
+            if (parent.count(dep.first)) {
+                parent[find(n.get())] = find(dep.first);
+            }
         }
     }
-
-    net->execute({});
-    net->reset_execution(true);  // wait for computations to complete
-    auto outputs = net->get_outputs();
-
-    std::list<std::tuple<primitive_id, memory::ptr, cache_tuple>> ret;
-    for (auto& out : outputs) {
-        cache_tuple cache_info{};
-        auto it = weightless_cache_map.find(out->id());
-        if (it != weightless_cache_map.end()) {
-            cache_info = it->second;
+    std::unordered_map<program_node*, size_t> comp_index;
+    std::vector<std::vector<std::shared_ptr<program_node>>> comps;
+    for (auto& n : nodes) {
+        auto root = find(n.get());
+        auto it = comp_index.find(root);
+        if (it == comp_index.end()) {
+            it = comp_index.emplace(root, comps.size()).first;
+            comps.emplace_back();
         }
-        ret.push_back({out->id(), out->output_memory_ptr(), cache_info});
+        comps[it->second].push_back(n);
+    }
+    const std::unordered_set<primitive_id> all_outputs(const_outputs.begin(), const_outputs.end());
+    std::unordered_set<program_node*> inputs(const_inputs.size());
+    for (auto* cin : const_inputs) {
+        inputs.insert(cin);
+    }
+
+    constexpr size_t batch_bytes = 64 * 1024 * 1024;
+    std::list<std::tuple<primitive_id, memory::ptr, cache_tuple>> ret;
+    size_t first = 0;
+    while (first < comps.size()) {
+        std::set<std::shared_ptr<program_node>> batch_nodes;
+        std::vector<primitive_id> batch_outputs;
+        std::vector<typed_program_node<data>*> batch_inputs;
+        size_t bytes = 0;
+        size_t last = first;
+        for (; last < comps.size() && (last == first || bytes < batch_bytes); ++last) {
+            for (auto& n : comps[last]) {
+                batch_nodes.insert(n);
+                if (all_outputs.count(n->id())) {
+                    batch_outputs.push_back(n->id());
+                    if (!n->get_output_layout(false).is_dynamic()) {
+                        bytes += n->get_output_layout(false).bytes_count();
+                    }
+                }
+                if (inputs.count(n.get())) {
+                    batch_inputs.push_back(&n->as<data>());
+                }
+            }
+        }
+        first = last;
+        if (batch_outputs.empty()) {
+            continue;
+        }
+
+        ExecutionConfig cf_config = config.clone();
+        cf_config.set_property(ov::intel_gpu::optimize_data(false));
+        cf_config.set_property(ov::intel_gpu::custom_outputs(batch_outputs));
+        cf_config.finalize(engine);
+        auto prog = program::build_program(engine, batch_nodes, cf_config, task_executor, true, onednn_impls);
+        network::ptr net = network::allocate_network(engine, prog, true, true);
+        std::map<primitive_id, cache_tuple> weightless_cache_map;
+        for (auto* cin : batch_inputs) {
+            net->set_input_data(cin->id(), cin->get_attached_memory_ptr());
+
+            auto users = cin->get_users();
+            if (users.size() == 1 && users.front()->is_type<reorder>()) {
+                auto rprim = users.front()->as<reorder>().get_primitive();
+                auto copy = std::shared_ptr<reorder>(new reorder(*rprim));
+                auto id = rprim->id;
+                auto cache_ptr = cin->as<data>().get_primitive()->cache_info;
+                auto layout_ptr = std::make_shared<layout>(cin->get_output_layout());
+                weightless_cache_map.emplace(id, std::make_tuple(cache_ptr, layout_ptr, copy));
+            }
+        }
+
+        net->execute({});
+        net->reset_execution(true);  // wait for computations to complete
+        for (auto& out : net->get_outputs()) {
+            cache_tuple cache_info{};
+            auto it = weightless_cache_map.find(out->id());
+            if (it != weightless_cache_map.end()) {
+                cache_info = it->second;
+            }
+            ret.push_back({out->id(), out->output_memory_ptr(), cache_info});
+        }
+        net.reset();
+        prog.reset();
+
+        // run() removes an input whose users are all constant nodes: release its data now.
+        for (auto* cin : batch_inputs) {
+            if (!has_non_const_user(*cin) && !cin->is_output()) {
+                cin->release_folded_memory();
+            }
+        }
     }
 
     return ret;

@@ -20,6 +20,11 @@ struct typed_program_node<data> : public typed_program_node_base<data> {
     memory& get_attached_memory() const { return *mem; }
     memory::ptr get_attached_memory_ptr() const { return mem; }
     void attach_memory(memory::ptr new_mem, bool invalidate_users_if_changed = true);
+    // Drops the data of a node that constant propagation folded and that the program removes next.
+    void release_folded_memory() {
+        mem.reset();
+        const_cast<data&>(*get_primitive()).mem.reset();
+    }
 
 private:
     memory::ptr mem;
