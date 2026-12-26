@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "evictable_constant.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
 #include "openvino/core/rt_info.hpp"
@@ -46,6 +47,7 @@ std::shared_ptr<ov::Node> fold_scaled(const ov::Output<ov::Node>& value, const s
             }
         }
     }
+    folded = make_evictable_constant(folded);
     folded->set_friendly_name(value.get_node()->get_friendly_name() + "_gated_mlp_scaled");
     ov::copy_runtime_info(value.get_node_shared_ptr(), std::static_pointer_cast<ov::Node>(folded));
     return folded;
